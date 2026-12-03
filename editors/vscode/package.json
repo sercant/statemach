@@ -1,0 +1,35 @@
+{
+  "name": "statemach",
+  "displayName": "Statemach (.sm)",
+  "description": "Syntax highlighting for Statemach (.sm) statechart files",
+  "version": "0.1.0",
+  "publisher": "statemach",
+  "engines": {
+    "vscode": "^1.60.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "statemach",
+        "aliases": [
+          "Statemach",
+          "statemach"
+        ],
+        "extensions": [
+          ".sm"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "statemach",
+        "scopeName": "source.statemach",
+        "path": "./syntaxes/statemach.tmLanguage.json"
+      }
+    ]
+  }
+}
