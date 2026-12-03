@@ -1,71 +1,476 @@
 const std = @import("std");
 const Io = std.Io;
-
+const Allocator = std.mem.Allocator;
 const statemach = @import("statemach");
 
+const ir = statemach.ir;
+const parser = statemach.parser;
+const validate = statemach.validate;
+const testgen = statemach.testgen;
+const diff = statemach.diff;
+const format = statemach.format;
+const git = statemach.git;
+
+const max_file_size = 16 * 1024 * 1024;
+
 pub fn main(init: std.process.Init) !void {
-    // Prints to stderr, unbuffered, ignoring potential errors.
-    std.debug.print("All your {s} are belong to us.\n", .{"codebase"});
-
-    // This is appropriate for anything that lives as long as the process.
-    const arena: std.mem.Allocator = init.arena.allocator();
-
-    // Accessing command line arguments:
-    const args = try init.minimal.args.toSlice(arena);
-    for (args) |arg| {
-        std.log.info("arg: {s}", .{arg});
-    }
-
-    // In order to do I/O operations need an `Io` instance.
+    const gpa = init.gpa;
     const io = init.io;
 
-    // Stdout is for the actual output of your application, for example if you
-    // are implementing gzip, then only the compressed bytes should be sent to
-    // stdout, not any debugging messages.
-    var stdout_buffer: [1024]u8 = undefined;
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+
+    var stdout_buffer: [4096]u8 = undefined;
     var stdout_file_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
     const stdout_writer = &stdout_file_writer.interface;
 
-    try statemach.printAnotherMessage(stdout_writer);
+    var stderr_buffer: [4096]u8 = undefined;
+    var stderr_file_writer: Io.File.Writer = .init(.stderr(), io, &stderr_buffer);
+    const stderr_writer = &stderr_file_writer.interface;
 
-    try stdout_writer.flush(); // Don't forget to flush!
+    const code = try runCli(gpa, io, args, stdout_writer, stderr_writer);
+    try stdout_writer.flush();
+    try stderr_writer.flush();
+    if (code != 0) {
+        std.process.exit(code);
+    }
 }
 
-test "simple test" {
-    const gpa = std.testing.allocator;
-    var list: std.ArrayList(i32) = .empty;
-    defer list.deinit(gpa); // Try commenting this out and see if zig detects the memory leak!
-    try list.append(gpa, 42);
-    try std.testing.expectEqual(@as(i32, 42), list.pop());
+pub fn runCli(
+    gpa: Allocator,
+    io: Io,
+    args: []const []const u8,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) !u8 {
+    if (args.len < 2 or std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help")) {
+        try printUsage(stdout);
+        return if (args.len < 2) 2 else 0;
+    }
+
+    const subcmd = args[1];
+    const rest = args[2..];
+
+    if (std.mem.eql(u8, subcmd, "check")) {
+        return cmdCheck(gpa, io, rest, stdout, stderr);
+    } else if (std.mem.eql(u8, subcmd, "tests")) {
+        return cmdTests(gpa, io, rest, stdout, stderr);
+    } else if (std.mem.eql(u8, subcmd, "diff")) {
+        return cmdDiff(gpa, io, rest, stdout, stderr);
+    } else {
+        try stderr.print("unknown command '{s}'\n", .{subcmd});
+        try printUsage(stderr);
+        return 2;
+    }
 }
 
-test "fuzz example" {
-    try std.testing.fuzz({}, testOne, .{});
+fn printUsage(w: *Io.Writer) Io.Writer.Error!void {
+    try w.writeAll(
+        \\Usage:
+        \\  statemach check <file.sm> [--format text|json]
+        \\  statemach tests <file.sm> [--format text|md|json] [--no-invalid]
+        \\  statemach diff <old.sm> <new.sm> [--format text|md|json]
+        \\  statemach diff --git [rev] <file.sm> [--format text|md|json]
+        \\
+    );
 }
 
-fn testOne(context: void, smith: *std.testing.Smith) !void {
-    _ = context;
-    // Try command `zig build test --fuzz -Doptimize=ReleaseFast` to see if it manages to fail this test case!
+const ParsedFlags = struct {
+    fmt: format.OutputFormat = .text,
+    no_invalid: bool = false,
+    use_git: bool = false,
+    positional: std.ArrayList([]const u8) = .empty,
 
-    const gpa = std.testing.allocator;
-    var list: std.ArrayList(u8) = .empty;
-    defer list.deinit(gpa);
-    while (!smith.eos()) switch (smith.value(enum { add_data, dup_data })) {
-        .add_data => {
-            const slice = try list.addManyAsSlice(gpa, smith.value(u4));
-            smith.bytes(slice);
-        },
-        .dup_data => {
-            if (list.items.len == 0) continue;
-            if (list.items.len > std.math.maxInt(u32)) return error.SkipZigTest;
-            const len = smith.valueRangeAtMost(u32, 1, @min(32, list.items.len));
-            const off = smith.valueRangeAtMost(u32, 0, @intCast(list.items.len - len));
-            try list.appendSlice(gpa, list.items[off..][0..len]);
-            try std.testing.expectEqualSlices(
-                u8,
-                list.items[off..][0..len],
-                list.items[list.items.len - len ..],
-            );
-        },
+    fn deinit(self: *ParsedFlags, gpa: Allocator) void {
+        self.positional.deinit(gpa);
+    }
+};
+
+fn parseFlags(gpa: Allocator, args: []const []const u8, stderr: *Io.Writer) !?ParsedFlags {
+    var flags: ParsedFlags = .{};
+    errdefer flags.deinit(gpa);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--format")) {
+            i += 1;
+            if (i >= args.len) {
+                try stderr.writeAll("missing argument for --format\n");
+                flags.deinit(gpa);
+                return null;
+            }
+            flags.fmt = format.OutputFormat.parse(args[i]) orelse {
+                try stderr.print("invalid --format '{s}'\n", .{args[i]});
+                flags.deinit(gpa);
+                return null;
+            };
+        } else if (std.mem.startsWith(u8, arg, "--format=")) {
+            const val = arg["--format=".len..];
+            flags.fmt = format.OutputFormat.parse(val) orelse {
+                try stderr.print("invalid --format '{s}'\n", .{val});
+                flags.deinit(gpa);
+                return null;
+            };
+        } else if (std.mem.eql(u8, arg, "--no-invalid")) {
+            flags.no_invalid = true;
+        } else if (std.mem.eql(u8, arg, "--git")) {
+            flags.use_git = true;
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            try stderr.print("unknown option '{s}'\n", .{arg});
+            flags.deinit(gpa);
+            return null;
+        } else {
+            try flags.positional.append(gpa, arg);
+        }
+    }
+    return flags;
+}
+
+fn readSmFile(gpa: Allocator, io: Io, path: []const u8, stderr: *Io.Writer) !?[]u8 {
+    return Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_file_size)) catch |err| {
+        try stderr.print("error reading '{s}': {s}\n", .{ path, @errorName(err) });
+        return null;
     };
+}
+
+const LoadedMachine = struct {
+    machine: ir.Machine,
+
+    fn deinit(self: *LoadedMachine, gpa: Allocator) void {
+        self.machine.deinit(gpa);
+    }
+};
+
+fn parseAndValidateOrReport(
+    gpa: Allocator,
+    label: []const u8,
+    source: []const u8,
+    fmt: format.OutputFormat,
+    diag_out: *Io.Writer,
+) !?LoadedMachine {
+    var parsed = try parser.parse(gpa, source);
+    errdefer parsed.deinit(gpa);
+
+    if (parsed.machine == null or parsed.hasErrors()) {
+        try format.formatDiagnostics(diag_out, label, source, parsed.diagnostics, fmt);
+        parsed.deinit(gpa);
+        return null;
+    }
+
+    var machine = parsed.machine.?;
+    parsed.machine = null;
+    parsed.deinit(gpa);
+    errdefer machine.deinit(gpa);
+
+    var val = try validate.validate(gpa, &machine);
+    defer val.deinit(gpa);
+
+    if (val.hasErrors()) {
+        try format.formatDiagnostics(diag_out, label, source, val.diagnostics, fmt);
+        machine.deinit(gpa);
+        return null;
+    }
+
+    return .{ .machine = machine };
+}
+
+fn cmdCheck(
+    gpa: Allocator,
+    io: Io,
+    args: []const []const u8,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) !u8 {
+    var flags = (try parseFlags(gpa, args, stderr)) orelse return 2;
+    defer flags.deinit(gpa);
+
+    if (flags.use_git or flags.no_invalid or flags.fmt == .md or flags.positional.items.len != 1) {
+        try stderr.writeAll("usage: statemach check <file.sm> [--format text|json]\n");
+        return 2;
+    }
+
+    const file_path = flags.positional.items[0];
+    const source = (try readSmFile(gpa, io, file_path, stderr)) orelse return 1;
+    defer gpa.free(source);
+
+    var parsed = try parser.parse(gpa, source);
+    defer parsed.deinit(gpa);
+
+    if (parsed.machine == null or parsed.hasErrors()) {
+        try format.formatDiagnostics(stdout, file_path, source, parsed.diagnostics, flags.fmt);
+        return 1;
+    }
+
+    var val = try validate.validate(gpa, &(parsed.machine.?));
+    defer val.deinit(gpa);
+
+    try format.formatDiagnostics(stdout, file_path, source, val.diagnostics, flags.fmt);
+    return if (val.hasErrors()) 1 else 0;
+}
+
+fn cmdTests(
+    gpa: Allocator,
+    io: Io,
+    args: []const []const u8,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) !u8 {
+    var flags = (try parseFlags(gpa, args, stderr)) orelse return 2;
+    defer flags.deinit(gpa);
+
+    if (flags.use_git or flags.positional.items.len != 1) {
+        try stderr.writeAll("usage: statemach tests <file.sm> [--format text|md|json] [--no-invalid]\n");
+        return 2;
+    }
+
+    const file_path = flags.positional.items[0];
+    const source = (try readSmFile(gpa, io, file_path, stderr)) orelse return 1;
+    defer gpa.free(source);
+
+    var loaded = (try parseAndValidateOrReport(gpa, file_path, source, .text, stderr)) orelse return 1;
+    defer loaded.deinit(gpa);
+
+    var plan = testgen.generate(gpa, &loaded.machine, .{
+        .include_invalid = !flags.no_invalid,
+    }) catch |err| switch (err) {
+        error.MacrostepCycleLimit => {
+            try stderr.print("error: macrostep cycle limit exceeded while exploring '{s}'\n", .{file_path});
+            return 1;
+        },
+        else => |e| return e,
+    };
+    defer plan.deinit(gpa);
+
+    try format.formatTestPlan(stdout, &plan, flags.fmt);
+    return 0;
+}
+
+fn cmdDiff(
+    gpa: Allocator,
+    io: Io,
+    args: []const []const u8,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) !u8 {
+    var flags = (try parseFlags(gpa, args, stderr)) orelse return 2;
+    defer flags.deinit(gpa);
+
+    if (flags.no_invalid) {
+        try stderr.writeAll("--no-invalid is not supported on 'diff'\n");
+        return 2;
+    }
+
+    var old_source: []u8 = undefined;
+    var old_label: []const u8 = undefined;
+    var old_label_owned: ?[]u8 = null;
+    defer if (old_label_owned) |l| gpa.free(l);
+
+    var new_path: []const u8 = undefined;
+
+    if (flags.use_git) {
+        if (flags.positional.items.len == 1) {
+            new_path = flags.positional.items[0];
+            const rev = "HEAD";
+            old_label_owned = try std.fmt.allocPrint(gpa, "{s}:{s}", .{ rev, new_path });
+            old_label = old_label_owned.?;
+            old_source = git.showFileAtRev(gpa, io, rev, new_path) catch |err| {
+                try stderr.print("git error reading '{s}' at '{s}': {s}\n", .{ new_path, rev, @errorName(err) });
+                return 1;
+            };
+        } else if (flags.positional.items.len == 2) {
+            const rev = flags.positional.items[0];
+            new_path = flags.positional.items[1];
+            old_label_owned = try std.fmt.allocPrint(gpa, "{s}:{s}", .{ rev, new_path });
+            old_label = old_label_owned.?;
+            old_source = git.showFileAtRev(gpa, io, rev, new_path) catch |err| {
+                try stderr.print("git error reading '{s}' at '{s}': {s}\n", .{ new_path, rev, @errorName(err) });
+                return 1;
+            };
+        } else {
+            try stderr.writeAll("usage: statemach diff --git [rev] <file.sm> [--format text|md|json]\n");
+            return 2;
+        }
+    } else {
+        if (flags.positional.items.len != 2) {
+            try stderr.writeAll("usage: statemach diff <old.sm> <new.sm> [--format text|md|json]\n");
+            return 2;
+        }
+        old_label = flags.positional.items[0];
+        new_path = flags.positional.items[1];
+        old_source = (try readSmFile(gpa, io, old_label, stderr)) orelse return 1;
+    }
+    defer gpa.free(old_source);
+
+    const new_source = (try readSmFile(gpa, io, new_path, stderr)) orelse return 1;
+    defer gpa.free(new_source);
+
+    var old_loaded = (try parseAndValidateOrReport(gpa, old_label, old_source, .text, stderr)) orelse return 1;
+    defer old_loaded.deinit(gpa);
+
+    var new_loaded = (try parseAndValidateOrReport(gpa, new_path, new_source, .text, stderr)) orelse return 1;
+    defer new_loaded.deinit(gpa);
+
+    var d = diff.computeDiff(gpa, &old_loaded.machine, &new_loaded.machine) catch |err| switch (err) {
+        error.MacrostepCycleLimit => {
+            try stderr.print("error: macrostep cycle limit exceeded while diffing '{s}' and '{s}'\n", .{ old_label, new_path });
+            return 1;
+        },
+        else => |e| return e,
+    };
+    defer d.deinit(gpa);
+
+    try format.formatDiff(stdout, &d, flags.fmt);
+    return 0;
+}
+
+fn runGitCmd(gpa: Allocator, io: Io, dir_path: []const u8, git_args: []const []const u8) !void {
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
+    try argv.append(gpa, "git");
+    try argv.append(gpa, "-C");
+    try argv.append(gpa, dir_path);
+    try argv.appendSlice(gpa, git_args);
+    const res = try std.process.run(gpa, io, .{ .argv = argv.items });
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    switch (res.term) {
+        .exited => |c| if (c != 0) return error.GitHelperFailed,
+        else => return error.GitHelperFailed,
+    }
+}
+
+test "end-to-end CLI check, tests, file diff, and git diff in temporary git repo" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(dir_path);
+
+    const sm_path = try std.fmt.allocPrint(gpa, "{s}/order.sm", .{dir_path});
+    defer gpa.free(sm_path);
+    const old_path = try std.fmt.allocPrint(gpa, "{s}/old.sm", .{dir_path});
+    defer gpa.free(old_path);
+
+    const v1 =
+        \\machine Order {
+        \\  initial Draft
+        \\  state Draft {
+        \\    on Submit [has_items] -> Paid / charge
+        \\  }
+        \\  final state Paid
+        \\}
+    ;
+    const v2 =
+        \\machine Order {
+        \\  initial Draft
+        \\  state Draft {
+        \\    on Submit [has_items] -> Paid / charge, audit
+        \\    on Cancel -> Cancelled
+        \\  }
+        \\  final state Paid
+        \\  final state Cancelled
+        \\}
+    ;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "order.sm", .data = v1 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "old.sm", .data = v1 });
+
+    // Initialize git repo and commit v1
+    try runGitCmd(gpa, io, dir_path, &.{"init"});
+    try runGitCmd(gpa, io, dir_path, &.{ "config", "user.email", "test@example.com" });
+    try runGitCmd(gpa, io, dir_path, &.{ "config", "user.name", "Tester" });
+    try runGitCmd(gpa, io, dir_path, &.{ "add", "order.sm" });
+    try runGitCmd(gpa, io, dir_path, &.{ "commit", "-m", "initial order" });
+
+    // Overwrite working tree order.sm with v2
+    try tmp.dir.writeFile(io, .{ .sub_path = "order.sm", .data = v2 });
+
+    // 1. check command (text + json)
+    {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var err: Io.Writer.Allocating = .init(gpa);
+        defer err.deinit();
+        const code = try runCli(gpa, io, &.{ "statemach", "check", sm_path, "--format", "json" }, &out.writer, &err.writer);
+        try std.testing.expectEqual(@as(u8, 0), code);
+        var parsed_json = try std.json.parseFromSlice(std.json.Value, gpa, out.written(), .{});
+        defer parsed_json.deinit();
+        try std.testing.expect(parsed_json.value.object.get("ok").?.bool);
+    }
+
+    // 2. tests command (--no-invalid, md)
+    {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var err: Io.Writer.Allocating = .init(gpa);
+        defer err.deinit();
+        const code = try runCli(gpa, io, &.{ "statemach", "tests", sm_path, "--format", "md", "--no-invalid" }, &out.writer, &err.writer);
+        try std.testing.expectEqual(@as(u8, 0), code);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "# Test Plan: `Order`") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "Cancel") != null);
+    }
+
+    // 3. file-to-file diff command (json)
+    {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var err: Io.Writer.Allocating = .init(gpa);
+        defer err.deinit();
+        const code = try runCli(gpa, io, &.{ "statemach", "diff", old_path, sm_path, "--format", "json" }, &out.writer, &err.writer);
+        try std.testing.expectEqual(@as(u8, 0), code);
+        var parsed_json = try std.json.parseFromSlice(std.json.Value, gpa, out.written(), .{});
+        defer parsed_json.deinit();
+        const tp = parsed_json.value.object.get("test_plan").?.object;
+        try std.testing.expect(tp.get("new").?.array.items.len >= 1);
+        try std.testing.expect(tp.get("modified").?.array.items.len >= 1);
+    }
+
+    // 4. diff --git HEAD <file.sm>
+    {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var err: Io.Writer.Allocating = .init(gpa);
+        defer err.deinit();
+        const code = try runCli(gpa, io, &.{ "statemach", "diff", "--git", "HEAD", sm_path, "--format", "text" }, &out.writer, &err.writer);
+        try std.testing.expectEqual(@as(u8, 0), code);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "+ state Cancelled") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "[NEW]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "[MODIFIED]") != null);
+    }
+
+    // 5. diff --git <file.sm> (default rev = HEAD)
+    {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var err: Io.Writer.Allocating = .init(gpa);
+        defer err.deinit();
+        const code = try runCli(gpa, io, &.{ "statemach", "diff", "--git", sm_path }, &out.writer, &err.writer);
+        try std.testing.expectEqual(@as(u8, 0), code);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "+ state Cancelled") != null);
+    }
+}
+
+test "CLI check returns non-zero exit code on invalid statechart" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.sm", .data = "machine Bad { initial Ghost state Real }" });
+    const bad_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/bad.sm", .{tmp.sub_path});
+    defer gpa.free(bad_path);
+
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var err: Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+
+    const code = try runCli(gpa, io, &.{ "statemach", "check", bad_path }, &out.writer, &err.writer);
+    try std.testing.expectEqual(@as(u8, 1), code);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "invalid_initial") != null);
 }

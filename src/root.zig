@@ -1,18 +1,21 @@
-//! By convention, root.zig is the root source file when making a package.
-const std = @import("std");
-const Io = std.Io;
+pub const ir = @import("ir.zig");
+pub const lexer = @import("lexer.zig");
+pub const parser = @import("parser.zig");
+pub const validate = @import("validate.zig");
+pub const semantics = @import("semantics.zig");
+pub const testgen = @import("testgen.zig");
+pub const diff = @import("diff.zig");
+pub const format = @import("format.zig");
+pub const git = @import("git.zig");
 
-/// This is a documentation comment to explain the `printAnotherMessage` function below.
-///
-/// Accepting an `Io.Writer` instance is a handy way to write reusable code.
-pub fn printAnotherMessage(writer: *Io.Writer) Io.Writer.Error!void {
-    try writer.print("Run `zig build test` to run the tests.\n", .{});
-}
-
-pub fn add(a: i32, b: i32) i32 {
-    return a + b;
-}
-
-test "basic add functionality" {
-    try std.testing.expect(add(3, 7) == 10);
+test {
+    _ = ir;
+    _ = lexer;
+    _ = parser;
+    _ = validate;
+    _ = semantics;
+    _ = testgen;
+    _ = diff;
+    _ = format;
+    _ = git;
 }
