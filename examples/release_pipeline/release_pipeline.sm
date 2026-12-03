@@ -1,0 +1,194 @@
+machine ReleasePipeline "CI/CD release and progressive deployment pipeline" {
+  initial Draft
+
+  state Draft "Release candidate is being assembled before CI starts" {
+    entry / init_release_record
+    on AddCommit / record_commit "Attach another commit to the release candidate"
+    on Submit [has_changes] -> Verification / snapshot_manifest "Start parallel CI verification"
+    on Cancel -> Cancelled / archive_draft
+  }
+
+  parallel Verification "Build, test suite, and security scanning run concurrently" {
+    entry / start_ci_timer
+    exit / stop_ci_timer
+
+    region Build {
+      initial Queued
+
+      state Queued "Waiting for a build runner" {
+        on RunnerAssigned -> Compiling / allocate_runner
+      }
+
+      state Compiling "Compiling artifacts and container images" {
+        on BuildSucceeded -> ArtifactReady / publish_artifact
+        on BuildFailed -> Failed / collect_build_logs
+      }
+
+      final state ArtifactReady "Immutable build artifact published"
+
+      state Failed "Build failed and can be retried" {
+        on RetryBuild -> Queued / clear_build_cache
+      }
+    }
+
+    region TestSuite {
+      initial WaitingForBuild
+
+      state WaitingForBuild "Blocked until the build produces an artifact" {
+        always [in(Build.ArtifactReady)] -> Running / start_test_runners
+      }
+
+      state Running "Executing automated test stages" {
+        initial Unit
+
+        state Unit "Running fast unit tests" {
+          on UnitPassed -> Integration / archive_unit_report
+          on UnitFailed -> Failed / collect_test_logs
+        }
+
+        state Integration "Running integration tests against staging deps" {
+          on IntegrationPassed -> Passed / archive_integration_report
+          on IntegrationFailed -> Failed / collect_test_logs
+        }
+      }
+
+      final state Passed "All automated test suites passed"
+
+      state Failed "Automated tests failed and can be re-run" {
+        on RetryTests [in(Build.ArtifactReady)] -> Running / reset_test_env
+      }
+    }
+
+    region SecurityScan {
+      initial Scanning
+
+      state Scanning "Running SAST, dependency audit, and image scan" {
+        on ScanClean -> Clean / sign_attestation
+        on VulnerabilityFound -> PolicyBlocked / open_security_ticket
+      }
+
+      final state Clean "Security policies satisfied and attested"
+
+      state PolicyBlocked "Blocked by a security policy violation" {
+        on WaiverApproved [security_lead_ok] -> Clean / log_security_waiver
+        on Rescan -> Scanning / refresh_advisory_db
+      }
+    }
+
+    always [in(Build.ArtifactReady) && in(TestSuite.Passed) && in(SecurityScan.Clean)] -> ReleaseGate / mark_ci_green "All verification regions succeeded"
+    on Cancel [!in(Build.ArtifactReady)] -> Cancelled / abort_ci_jobs "Cancel before artifact publication"
+    on Abort -> Cancelled / abort_ci_jobs "Force-abort verification at any point"
+  }
+
+  state ReleaseGate "Policy, freeze window, and human approval gate" {
+    initial Evaluating
+    entry / enter_release_gate
+    exit / leave_release_gate
+
+    state Evaluating "Evaluating freeze window and approval requirements" {
+      always [freeze_active && !is_hotfix] -> Frozen / notify_freeze
+      always [freeze_active && is_hotfix] -> PendingApproval / request_hotfix_review
+      always [!freeze_active && requires_approval] -> PendingApproval / request_review
+      always [!freeze_active && !requires_approval] -> Approved / auto_approve
+    }
+
+    state PendingApproval "Waiting for release manager sign-off" {
+      on Comment / append_audit_log
+      on Approve [approver_authorized] -> Approved / record_approval
+      on Reject -> Cancelled / record_rejection
+      on FreezeDeclared [!is_hotfix] -> Frozen / notify_freeze
+    }
+
+    state Frozen "Deployment blocked by an active change freeze" {
+      on FreezeLifted -> Evaluating / clear_freeze_notice
+      on EscalateHotfix [is_hotfix] -> PendingApproval / request_hotfix_review
+    }
+
+    state Approved "Release cleared to begin canary rollout" {
+      on StartDeploy -> CanaryRollout / lock_release
+    }
+
+    on Cancel -> Cancelled / release_gate_lock
+  }
+
+  parallel CanaryRollout "Progressive traffic shifting with continuous health monitoring" {
+    entry / start_canary_dashboard
+    exit / stop_canary_dashboard
+
+    region TrafficShift {
+      initial Canary5
+
+      state Canary5 "5% of production traffic routed to canary" {
+        on AdvanceCanary [in(HealthMonitor.Observing)] -> Canary25 / shift_traffic_25
+      }
+
+      state Canary25 "25% of production traffic routed to canary" {
+        on AdvanceCanary [in(HealthMonitor.Observing)] -> Canary50 / shift_traffic_50
+      }
+
+      state Canary50 "50% of production traffic routed to canary" {
+        on AdvanceCanary [in(HealthMonitor.Observing)] -> FullCanary / shift_traffic_100
+      }
+
+      final state FullCanary "100% canary traffic reached"
+    }
+
+    region HealthMonitor {
+      initial Observing
+
+      state Observing "Evaluating error rate and latency SLOs" {
+        on MetricsHealthy [slo_met] -> Healthy / record_slo_pass
+        on AnomalyDetected -> Degraded / raise_canary_alert
+      }
+
+      final state Healthy "Canary health checks passed SLO thresholds"
+
+      state Degraded "Canary breached SLO thresholds"
+    }
+
+    always [in(TrafficShift.FullCanary) && in(HealthMonitor.Healthy)] -> Production / promote_traffic "Canary verified at 100% traffic"
+    always [in(HealthMonitor.Degraded)] -> Rollback / trigger_auto_rollback "Automatic rollback on SLO breach"
+    on Heartbeat / record_canary_metrics
+    on ManualRollback -> Rollback / trigger_manual_rollback
+  }
+
+  state Production "Serving 100% production traffic" {
+    initial Soaking
+    entry / notify_prod_live
+
+    state Soaking "Post-promotion soak window" {
+      on Heartbeat / record_prod_metrics
+      on SoakPassed -> Released / finalize_release
+      on IncidentDetected -> Rollback / trigger_incident_rollback
+    }
+
+    final state Released "Release permanently promoted"
+  }
+
+  state Rollback "Restoring previous known-good release" {
+    initial Draining
+    entry / start_rollback_timer
+    exit / stop_rollback_timer
+
+    state Draining "Draining in-flight requests from the faulty release" {
+      on Drained -> Restoring / detach_canary
+    }
+
+    state Restoring "Restoring previous artifact and configuration" {
+      on Restored [health_ok] -> RolledBack / verify_restore
+      on Restored [!health_ok] -> RollbackFailed / page_oncall
+    }
+
+    state RollbackFailed "Automated restore failed; requires operator intervention" {
+      on ManualRecover -> RolledBack / log_manual_recovery
+    }
+  }
+
+  final state RolledBack "Previous production version restored" {
+    entry / post_incident_summary
+  }
+
+  final state Cancelled "Release pipeline terminated before production" {
+    entry / cleanup_release_resources
+  }
+}
