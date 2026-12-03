@@ -23,18 +23,44 @@ pub fn main(init: std.process.Init) !void {
 
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_file_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
-    const stdout_writer = &stdout_file_writer.interface;
 
     var stderr_buffer: [4096]u8 = undefined;
     var stderr_file_writer: Io.File.Writer = .init(.stderr(), io, &stderr_buffer);
-    const stderr_writer = &stderr_file_writer.interface;
 
-    const code = try runCli(gpa, io, args, stdout_writer, stderr_writer);
-    try stdout_writer.flush();
-    try stderr_writer.flush();
+    const code = try runCliToFileWriters(gpa, io, args, &stdout_file_writer, &stderr_file_writer);
     if (code != 0) {
         std.process.exit(code);
     }
+}
+
+fn isWriterBrokenPipe(fw: *const Io.File.Writer) bool {
+    return if (fw.err) |e| e == error.BrokenPipe else false;
+}
+
+fn isBrokenPipe(err: anyerror, stdout_fw: *const Io.File.Writer, stderr_fw: *const Io.File.Writer) bool {
+    return err == error.WriteFailed and (isWriterBrokenPipe(stdout_fw) or isWriterBrokenPipe(stderr_fw));
+}
+
+fn runCliToFileWriters(
+    gpa: Allocator,
+    io: Io,
+    args: []const []const u8,
+    stdout_file_writer: *Io.File.Writer,
+    stderr_file_writer: *Io.File.Writer,
+) !u8 {
+    const code = runCli(gpa, io, args, &stdout_file_writer.interface, &stderr_file_writer.interface) catch |err| {
+        if (isBrokenPipe(err, stdout_file_writer, stderr_file_writer)) return 0;
+        return err;
+    };
+    stdout_file_writer.interface.flush() catch |err| {
+        if (isBrokenPipe(err, stdout_file_writer, stderr_file_writer)) return 0;
+        return err;
+    };
+    stderr_file_writer.interface.flush() catch |err| {
+        if (isBrokenPipe(err, stdout_file_writer, stderr_file_writer)) return 0;
+        return err;
+    };
+    return code;
 }
 
 pub fn runCli(
@@ -537,4 +563,43 @@ test "embedded skill doc example parses and validates cleanly" {
     var val = try validate.validate(gpa, &(parsed.machine.?));
     defer val.deinit(gpa);
     try std.testing.expect(!val.hasErrors());
+}
+
+test "CLI exits quietly on broken stdout pipe during write and flush" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Small output -> BrokenPipe happens on flush()
+    {
+        var fds: [2]std.posix.fd_t = undefined;
+        try std.testing.expectEqual(@as(usize, 0), std.posix.system.pipe(&fds));
+        std.Io.File.close(.{ .handle = fds[0], .flags = .{ .nonblocking = false } }, io);
+        const write_file: Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+        defer write_file.close(io);
+
+        var out_buf: [4096]u8 = undefined;
+        var out_fw: Io.File.Writer = .init(write_file, io, &out_buf);
+        var err_buf: [4096]u8 = undefined;
+        var err_fw: Io.File.Writer = .init(.stderr(), io, &err_buf);
+
+        const code = try runCliToFileWriters(gpa, io, &.{ "statemach", "--help" }, &out_fw, &err_fw);
+        try std.testing.expectEqual(@as(u8, 0), code);
+    }
+
+    // 2. Large output -> BrokenPipe happens mid-write inside runCli()
+    {
+        var fds: [2]std.posix.fd_t = undefined;
+        try std.testing.expectEqual(@as(usize, 0), std.posix.system.pipe(&fds));
+        std.Io.File.close(.{ .handle = fds[0], .flags = .{ .nonblocking = false } }, io);
+        const write_file: Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+        defer write_file.close(io);
+
+        var out_buf: [64]u8 = undefined;
+        var out_fw: Io.File.Writer = .init(write_file, io, &out_buf);
+        var err_buf: [4096]u8 = undefined;
+        var err_fw: Io.File.Writer = .init(.stderr(), io, &err_buf);
+
+        const code = try runCliToFileWriters(gpa, io, &.{ "statemach", "skill" }, &out_fw, &err_fw);
+        try std.testing.expectEqual(@as(u8, 0), code);
+    }
 }

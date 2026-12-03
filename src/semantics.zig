@@ -140,24 +140,34 @@ pub fn properLCA(machine: *const Machine, a: StateId, b: StateId) StateId {
     return 0;
 }
 
-pub fn initConfig(
+pub fn initConfigUnsettled(
     gpa: Allocator,
     machine: *const Machine,
-    env: GuardEnv,
-) SemanticsError!struct { config: Config, result: StepResult } {
+    actions: *std.ArrayList(ActionRecord),
+) Allocator.Error!Config {
     var config = try Config.initEmpty(gpa, machine.stateCount());
     errdefer config.deinit(gpa);
-
-    var actions: std.ArrayList(ActionRecord) = .empty;
-    errdefer actions.deinit(gpa);
-    var fired_transitions: std.ArrayList(TransitionId) = .empty;
-    errdefer fired_transitions.deinit(gpa);
 
     config.setActive(0);
     for (machine.stateEntryActions(0)) |act| {
         try actions.append(gpa, .{ .phase = .entry, .action = act });
     }
-    try enterInitialChildren(machine, 0, &config, &actions, gpa);
+    try enterInitialChildren(machine, 0, &config, actions, gpa);
+    return config;
+}
+
+pub fn initConfig(
+    gpa: Allocator,
+    machine: *const Machine,
+    env: GuardEnv,
+) SemanticsError!struct { config: Config, result: StepResult } {
+    var actions: std.ArrayList(ActionRecord) = .empty;
+    errdefer actions.deinit(gpa);
+    var fired_transitions: std.ArrayList(TransitionId) = .empty;
+    errdefer fired_transitions.deinit(gpa);
+
+    var config = try initConfigUnsettled(gpa, machine, &actions);
+    errdefer config.deinit(gpa);
 
     try settleAlways(gpa, machine, &config, env, &fired_transitions, &actions);
 
@@ -227,7 +237,7 @@ fn settleAlways(
     }
 }
 
-fn selectEnabledTransitions(
+pub fn selectEnabledTransitions(
     gpa: Allocator,
     machine: *const Machine,
     config: *const Config,
@@ -341,7 +351,7 @@ fn transitionsConflict(
     }
 }
 
-fn executeMicrostep(
+pub fn executeMicrostep(
     gpa: Allocator,
     machine: *const Machine,
     config: *Config,

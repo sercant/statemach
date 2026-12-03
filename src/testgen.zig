@@ -206,39 +206,56 @@ pub fn generate(gpa: Allocator, machine: *const Machine, options: GenerateOption
     var table: ConfigTable = .{};
     defer table.deinit(gpa);
 
-    var init_res = try semantics.initConfig(gpa, machine, .{});
-    defer init_res.result.deinit(gpa);
+    var base_actions: std.ArrayList(semantics.ActionRecord) = .empty;
+    defer base_actions.deinit(gpa);
+    var base_cfg = try semantics.initConfigUnsettled(gpa, machine, &base_actions);
+    defer base_cfg.deinit(gpa);
 
-    markConfigLocalStates(machine, &init_res.config, seen_local);
-    _ = try table.append(gpa, .{
-        .config = init_res.config,
-        .parent = null,
-        .depth = 0,
-        .via_event = null,
-        .via_assumptions = try gpa.alloc(GuardBinding, 0),
-    });
+    var init_outcomes: std.ArrayList(SettledOutcome) = .empty;
+    defer {
+        for (init_outcomes.items) |*o| o.deinit(gpa);
+        init_outcomes.deinit(gpa);
+    }
+    try settleAlwaysBranches(gpa, machine, &base_cfg, &.{}, &.{}, base_actions.items, 0, &init_outcomes);
+
+    for (init_outcomes.items) |*outcome| {
+        for (outcome.fired_transitions) |tid| {
+            if (!covered_trans[tid]) {
+                covered_trans[tid] = true;
+                const tc = try buildTransitionTestCase(
+                    gpa,
+                    machine,
+                    &table,
+                    null,
+                    tid,
+                    "(initial)",
+                    outcome.bindings,
+                    &outcome.config,
+                    outcome.actions,
+                );
+                try cases.append(gpa, tc);
+            }
+        }
+        if (table.nodes.items.len < options.max_configs and !table.contains(&outcome.config)) {
+            markConfigLocalStates(machine, &outcome.config, seen_local);
+            var cfg_clone = try outcome.config.clone(gpa);
+            errdefer cfg_clone.deinit(gpa);
+            const dup_bindings = try gpa.dupe(GuardBinding, outcome.bindings);
+            errdefer gpa.free(dup_bindings);
+            _ = try table.append(gpa, .{
+                .config = cfg_clone,
+                .parent = null,
+                .depth = 0,
+                .via_event = null,
+                .via_assumptions = dup_bindings,
+            });
+        }
+    }
 
     const initial_states = try formatConfigLeaves(gpa, machine, &table.nodes.items[0].config);
     errdefer {
         for (initial_states) |s| gpa.free(s);
         gpa.free(initial_states);
-    }
-
-    // Record any `always` transitions that fired during initial macrostep settlement.
-    for (init_res.result.fired_transitions) |tid| {
-        covered_trans[tid] = true;
-        const tc = try buildTransitionTestCase(
-            gpa,
-            machine,
-            &table,
-            0,
-            tid,
-            "(initial)",
-            &.{},
-            &table.nodes.items[0].config,
-            init_res.result.actions,
-        );
-        try cases.append(gpa, tc);
     }
 
     var queue_idx: usize = 0;
@@ -259,50 +276,65 @@ pub fn generate(gpa: Allocator, machine: *const Machine, options: GenerateOption
             const bindings = maybe_bindings orelse continue;
             defer gpa.free(bindings);
 
-            var next_cfg = try table.nodes.items[node_idx].config.clone(gpa);
-            var next_owned = true;
-            defer if (next_owned) next_cfg.deinit(gpa);
+            var mid_cfg = try table.nodes.items[node_idx].config.clone(gpa);
+            defer mid_cfg.deinit(gpa);
 
-            var step_res = try semantics.step(gpa, machine, &next_cfg, ev_id, .{ .bindings = bindings });
-            defer step_res.deinit(gpa);
+            var selected: std.ArrayList(TransitionId) = .empty;
+            defer selected.deinit(gpa);
+            try semantics.selectEnabledTransitions(gpa, machine, &mid_cfg, ev_id, .{ .bindings = bindings }, &selected);
+            if (selected.items.len == 0) continue;
 
-            if (!step_res.fired) continue;
+            var mid_fired: std.ArrayList(TransitionId) = .empty;
+            defer mid_fired.deinit(gpa);
+            var mid_actions: std.ArrayList(semantics.ActionRecord) = .empty;
+            defer mid_actions.deinit(gpa);
+            try semantics.executeMicrostep(gpa, machine, &mid_cfg, selected.items, &mid_fired, &mid_actions);
 
-            var any_newly_covered = false;
-            for (step_res.fired_transitions) |fired_tid| {
-                if (!covered_trans[fired_tid]) {
-                    covered_trans[fired_tid] = true;
-                    any_newly_covered = true;
-                    const tc = try buildTransitionTestCase(
-                        gpa,
-                        machine,
-                        &table,
-                        node_idx,
-                        fired_tid,
-                        machine.getString(ev_id),
-                        bindings,
-                        &next_cfg,
-                        step_res.actions,
-                    );
-                    try cases.append(gpa, tc);
-                }
+            var step_outcomes: std.ArrayList(SettledOutcome) = .empty;
+            defer {
+                for (step_outcomes.items) |*o| o.deinit(gpa);
+                step_outcomes.deinit(gpa);
             }
+            try settleAlwaysBranches(gpa, machine, &mid_cfg, bindings, mid_fired.items, mid_actions.items, 0, &step_outcomes);
 
-            if (depth < options.max_depth and table.nodes.items.len < options.max_configs and !table.contains(&next_cfg)) {
-                const is_uncoupled_local = isUncoupledLocalStep(machine, coupled_regions, &step_res);
-                const has_new_local = hasUnseenLocalState(machine, &next_cfg, seen_local);
-                if (!is_uncoupled_local or has_new_local or any_newly_covered) {
-                    markConfigLocalStates(machine, &next_cfg, seen_local);
-                    const dup_bindings = try gpa.dupe(GuardBinding, bindings);
-                    errdefer gpa.free(dup_bindings);
-                    next_owned = false;
-                    _ = try table.append(gpa, .{
-                        .config = next_cfg,
-                        .parent = node_idx,
-                        .depth = depth + 1,
-                        .via_event = ev_id,
-                        .via_assumptions = dup_bindings,
-                    });
+            for (step_outcomes.items) |*outcome| {
+                var any_newly_covered = false;
+                for (outcome.fired_transitions) |fired_tid| {
+                    if (!covered_trans[fired_tid]) {
+                        covered_trans[fired_tid] = true;
+                        any_newly_covered = true;
+                        const tc = try buildTransitionTestCase(
+                            gpa,
+                            machine,
+                            &table,
+                            node_idx,
+                            fired_tid,
+                            machine.getString(ev_id),
+                            outcome.bindings,
+                            &outcome.config,
+                            outcome.actions,
+                        );
+                        try cases.append(gpa, tc);
+                    }
+                }
+
+                if (depth < options.max_depth and table.nodes.items.len < options.max_configs and !table.contains(&outcome.config)) {
+                    const is_uncoupled_local = isUncoupledLocalStep(machine, coupled_regions, outcome.fired_transitions);
+                    const has_new_local = hasUnseenLocalState(machine, &outcome.config, seen_local);
+                    if (!is_uncoupled_local or has_new_local or any_newly_covered) {
+                        markConfigLocalStates(machine, &outcome.config, seen_local);
+                        var cfg_clone = try outcome.config.clone(gpa);
+                        errdefer cfg_clone.deinit(gpa);
+                        const dup_bindings = try gpa.dupe(GuardBinding, outcome.bindings);
+                        errdefer gpa.free(dup_bindings);
+                        _ = try table.append(gpa, .{
+                            .config = cfg_clone,
+                            .parent = node_idx,
+                            .depth = depth + 1,
+                            .via_event = ev_id,
+                            .via_assumptions = dup_bindings,
+                        });
+                    }
                 }
             }
         }
@@ -464,7 +496,7 @@ fn buildTransitionTestCase(
     gpa: Allocator,
     machine: *const Machine,
     table: *const ConfigTable,
-    setup_node_idx: u32,
+    setup_node_idx: ?u32,
     tid: TransitionId,
     trigger_event: []const u8,
     trigger_bindings: []const GuardBinding,
@@ -594,15 +626,23 @@ fn buildInvalidTestCase(
     };
 }
 
-fn buildSetupSteps(gpa: Allocator, machine: *const Machine, table: *const ConfigTable, target_node_idx: u32) ![]SetupStep {
+fn buildSetupSteps(gpa: Allocator, machine: *const Machine, table: *const ConfigTable, target_node_idx: ?u32) ![]SetupStep {
+    const start_idx = target_node_idx orelse return try gpa.alloc(SetupStep, 0);
+
     var chain: std.ArrayList(u32) = .empty;
     defer chain.deinit(gpa);
 
-    var cur: ?u32 = target_node_idx;
+    var cur: ?u32 = start_idx;
     while (cur) |idx| {
-        if (table.nodes.items[idx].parent == null) break;
+        const node = &table.nodes.items[idx];
+        if (node.parent == null) {
+            if (node.via_assumptions.len > 0) {
+                try chain.append(gpa, idx);
+            }
+            break;
+        }
         try chain.append(gpa, idx);
-        cur = table.nodes.items[idx].parent;
+        cur = node.parent;
     }
 
     const steps = try gpa.alloc(SetupStep, chain.items.len);
@@ -617,8 +657,9 @@ fn buildSetupSteps(gpa: Allocator, machine: *const Machine, table: *const Config
     while (i > 0) {
         i -= 1;
         const n = &table.nodes.items[chain.items[i]];
+        const ev_name = if (n.via_event) |ev| machine.getString(ev) else "(initial)";
         steps[out_i] = .{
-            .event = try gpa.dupe(u8, machine.getString(n.via_event.?)),
+            .event = try gpa.dupe(u8, ev_name),
             .assumptions = try dupAssumptions(gpa, machine, n.via_assumptions),
             .resulting_states = try formatConfigLeaves(gpa, machine, &n.config),
         };
@@ -702,13 +743,203 @@ fn collectOpaqueVars(
     }
 }
 
-/// Finds opaque guard bindings so `tid` can fire in `cfg` without being shadowed
-/// by earlier sibling transitions on `tid.source` or active strict-descendant transitions.
+const max_macrostep_branches: usize = 64;
+
+const SettledOutcome = struct {
+    config: Config,
+    bindings: []GuardBinding,
+    fired_transitions: []TransitionId,
+    actions: []semantics.ActionRecord,
+
+    fn deinit(self: *SettledOutcome, gpa: Allocator) void {
+        self.config.deinit(gpa);
+        gpa.free(self.bindings);
+        gpa.free(self.fired_transitions);
+        gpa.free(self.actions);
+    }
+};
+
+fn appendSettledOutcome(
+    gpa: Allocator,
+    config: *const Config,
+    bindings: []const GuardBinding,
+    fired_transitions: []const TransitionId,
+    actions: []const semantics.ActionRecord,
+    outcomes: *std.ArrayList(SettledOutcome),
+) Allocator.Error!void {
+    var cfg_clone = try config.clone(gpa);
+    errdefer cfg_clone.deinit(gpa);
+    const bindings_clone = try gpa.dupe(GuardBinding, bindings);
+    errdefer gpa.free(bindings_clone);
+    const fired_clone = try gpa.dupe(TransitionId, fired_transitions);
+    errdefer gpa.free(fired_clone);
+    const actions_clone = try gpa.dupe(semantics.ActionRecord, actions);
+    errdefer gpa.free(actions_clone);
+    try outcomes.append(gpa, .{
+        .config = cfg_clone,
+        .bindings = bindings_clone,
+        .fired_transitions = fired_clone,
+        .actions = actions_clone,
+    });
+}
+
+fn collectActiveAlwaysTransitions(
+    gpa: Allocator,
+    machine: *const Machine,
+    cfg: *const Config,
+    out: *std.ArrayList(TransitionId),
+) Allocator.Error!void {
+    for (0..machine.stateCount()) |i| {
+        const sid: StateId = @intCast(i);
+        if (!cfg.isActive(sid)) continue;
+        for (machine.stateTransitions(sid)) |tid| {
+            if (machine.transition_events[tid] == null) {
+                try out.append(gpa, tid);
+            }
+        }
+    }
+}
+
+fn bindingContains(bindings: []const GuardBinding, name: StringId) bool {
+    for (bindings) |b| {
+        if (b.name == name) return true;
+    }
+    return false;
+}
+
+fn guardHasFreeOpaqueVar(machine: *const Machine, gid: GuardExprId, fixed: []const GuardBinding) bool {
+    return switch (machine.guards[gid]) {
+        .opaque_name => |op| !bindingContains(fixed, op.name),
+        .in_state => false,
+        .not => |inner| guardHasFreeOpaqueVar(machine, inner, fixed),
+        .and_op => |op| guardHasFreeOpaqueVar(machine, op.lhs, fixed) or guardHasFreeOpaqueVar(machine, op.rhs, fixed),
+    };
+}
+
+fn hasFreeOpaqueAlways(machine: *const Machine, active_always: []const TransitionId, fixed: []const GuardBinding) bool {
+    for (active_always) |tid| {
+        const gid = machine.transition_guards[tid] orelse continue;
+        if (guardHasFreeOpaqueVar(machine, gid, fixed)) return true;
+    }
+    return false;
+}
+
+fn settleAlwaysBranches(
+    gpa: Allocator,
+    machine: *const Machine,
+    config: *const Config,
+    fixed_bindings: []const GuardBinding,
+    fired_transitions: []const TransitionId,
+    actions: []const semantics.ActionRecord,
+    depth: usize,
+    outcomes: *std.ArrayList(SettledOutcome),
+) semantics.SemanticsError!void {
+    if (outcomes.items.len >= max_macrostep_branches) return;
+
+    var active_always: std.ArrayList(TransitionId) = .empty;
+    defer active_always.deinit(gpa);
+    try collectActiveAlwaysTransitions(gpa, machine, config, &active_always);
+
+    if (active_always.items.len == 0) {
+        try appendSettledOutcome(gpa, config, fixed_bindings, fired_transitions, actions, outcomes);
+        return;
+    }
+
+    var selected: std.ArrayList(TransitionId) = .empty;
+    defer selected.deinit(gpa);
+
+    if (!hasFreeOpaqueAlways(machine, active_always.items, fixed_bindings)) {
+        try semantics.selectEnabledTransitions(gpa, machine, config, null, .{ .bindings = fixed_bindings }, &selected);
+        if (selected.items.len == 0) {
+            try appendSettledOutcome(gpa, config, fixed_bindings, fired_transitions, actions, outcomes);
+            return;
+        }
+        if (depth >= semantics.max_macrosteps) return error.MacrostepCycleLimit;
+
+        var next_cfg = try config.clone(gpa);
+        defer next_cfg.deinit(gpa);
+        var next_fired: std.ArrayList(TransitionId) = .empty;
+        defer next_fired.deinit(gpa);
+        try next_fired.appendSlice(gpa, fired_transitions);
+        var next_actions: std.ArrayList(semantics.ActionRecord) = .empty;
+        defer next_actions.deinit(gpa);
+        try next_actions.appendSlice(gpa, actions);
+
+        try semantics.executeMicrostep(gpa, machine, &next_cfg, selected.items, &next_fired, &next_actions);
+        try settleAlwaysBranches(gpa, machine, &next_cfg, fixed_bindings, next_fired.items, next_actions.items, depth + 1, outcomes);
+        return;
+    }
+
+    var seen_selected: std.ArrayList([]TransitionId) = .empty;
+    defer {
+        for (seen_selected.items) |s| gpa.free(s);
+        seen_selected.deinit(gpa);
+    }
+
+    for (active_always.items) |tid| {
+        if (outcomes.items.len >= max_macrostep_branches) return;
+
+        const bindings = (try solveTransitionGuardsWithFixed(gpa, machine, tid, config, fixed_bindings)) orelse continue;
+        defer gpa.free(bindings);
+
+        selected.clearRetainingCapacity();
+        try semantics.selectEnabledTransitions(gpa, machine, config, null, .{ .bindings = bindings }, &selected);
+        if (selected.items.len == 0) continue;
+
+        var dup = false;
+        for (seen_selected.items) |prev| {
+            if (std.mem.eql(TransitionId, prev, selected.items)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        try seen_selected.append(gpa, try gpa.dupe(TransitionId, selected.items));
+
+        if (depth >= semantics.max_macrosteps) return error.MacrostepCycleLimit;
+
+        var next_cfg = try config.clone(gpa);
+        defer next_cfg.deinit(gpa);
+        var next_fired: std.ArrayList(TransitionId) = .empty;
+        defer next_fired.deinit(gpa);
+        try next_fired.appendSlice(gpa, fired_transitions);
+        var next_actions: std.ArrayList(semantics.ActionRecord) = .empty;
+        defer next_actions.deinit(gpa);
+        try next_actions.appendSlice(gpa, actions);
+
+        try semantics.executeMicrostep(gpa, machine, &next_cfg, selected.items, &next_fired, &next_actions);
+        try settleAlwaysBranches(gpa, machine, &next_cfg, bindings, next_fired.items, next_actions.items, depth + 1, outcomes);
+    }
+
+    if (outcomes.items.len < max_macrostep_branches) {
+        if (try solveAllAlwaysFalseWithFixed(gpa, machine, active_always.items, config, fixed_bindings)) |false_bindings| {
+            defer gpa.free(false_bindings);
+            selected.clearRetainingCapacity();
+            try semantics.selectEnabledTransitions(gpa, machine, config, null, .{ .bindings = false_bindings }, &selected);
+            if (selected.items.len == 0) {
+                try appendSettledOutcome(gpa, config, false_bindings, fired_transitions, actions, outcomes);
+            }
+        }
+    }
+}
+
 fn solveTransitionGuards(
     gpa: Allocator,
     machine: *const Machine,
     tid: TransitionId,
     cfg: *const Config,
+) !?[]GuardBinding {
+    return solveTransitionGuardsWithFixed(gpa, machine, tid, cfg, &.{});
+}
+
+/// Finds opaque guard bindings extending `fixed_bindings` so `tid` can fire in `cfg` without being shadowed
+/// by earlier sibling transitions on `tid.source` or active strict-descendant transitions.
+fn solveTransitionGuardsWithFixed(
+    gpa: Allocator,
+    machine: *const Machine,
+    tid: TransitionId,
+    cfg: *const Config,
+    fixed_bindings: []const GuardBinding,
 ) !?[]GuardBinding {
     const ev = machine.transition_events[tid];
     const src = machine.transition_sources[tid];
@@ -737,7 +968,25 @@ fn solveTransitionGuards(
     }
 
     const must_be_true: []const GuardExprId = if (machine.transition_guards[tid]) |gid| &.{gid} else &.{};
-    return solveGuardSystem(gpa, machine, must_be_true, must_be_false.items, cfg);
+    return solveGuardSystemWithFixed(gpa, machine, must_be_true, must_be_false.items, cfg, fixed_bindings);
+}
+
+fn solveAllAlwaysFalseWithFixed(
+    gpa: Allocator,
+    machine: *const Machine,
+    active_always: []const TransitionId,
+    cfg: *const Config,
+    fixed_bindings: []const GuardBinding,
+) !?[]GuardBinding {
+    var must_be_false: std.ArrayList(GuardExprId) = .empty;
+    defer must_be_false.deinit(gpa);
+
+    for (active_always) |tid| {
+        const gid = machine.transition_guards[tid] orelse return null;
+        try must_be_false.append(gpa, gid);
+    }
+
+    return solveGuardSystemWithFixed(gpa, machine, &.{}, must_be_false.items, cfg, fixed_bindings);
 }
 
 /// Finds opaque guard bindings making every active transition for `ev` evaluate to false in `cfg`.
@@ -757,26 +1006,39 @@ fn solveAllGuardsFalseForEvent(
         try must_be_false.append(gpa, gid);
     }
 
-    return solveGuardSystem(gpa, machine, &.{}, must_be_false.items, cfg);
+    return solveGuardSystemWithFixed(gpa, machine, &.{}, must_be_false.items, cfg, &.{});
 }
 
-fn solveGuardSystem(
+fn solveGuardSystemWithFixed(
     gpa: Allocator,
     machine: *const Machine,
     must_be_true: []const GuardExprId,
     must_be_false: []const GuardExprId,
     cfg: *const Config,
+    fixed_bindings: []const GuardBinding,
 ) !?[]GuardBinding {
-    var vars: std.ArrayList(StringId) = .empty;
-    defer vars.deinit(gpa);
+    var all_vars: std.ArrayList(StringId) = .empty;
+    defer all_vars.deinit(gpa);
 
-    for (must_be_true) |gid| try collectOpaqueVars(machine, gid, gpa, &vars);
-    for (must_be_false) |gid| try collectOpaqueVars(machine, gid, gpa, &vars);
+    for (must_be_true) |gid| try collectOpaqueVars(machine, gid, gpa, &all_vars);
+    for (must_be_false) |gid| try collectOpaqueVars(machine, gid, gpa, &all_vars);
 
-    if (vars.items.len > 12) {
-        const bindings = try gpa.alloc(GuardBinding, vars.items.len);
+    var free_vars: std.ArrayList(StringId) = .empty;
+    defer free_vars.deinit(gpa);
+    for (all_vars.items) |v| {
+        if (!bindingContains(fixed_bindings, v)) {
+            try free_vars.append(gpa, v);
+        }
+    }
+
+    const fixed_len = fixed_bindings.len;
+    const k = free_vars.items.len;
+
+    if (k > 12) {
+        const bindings = try gpa.alloc(GuardBinding, fixed_len + k);
+        @memcpy(bindings[0..fixed_len], fixed_bindings);
         for ([_]bool{ true, false }) |val| {
-            for (vars.items, 0..) |v, i| bindings[i] = .{ .name = v, .value = val };
+            for (free_vars.items, 0..) |v, i| bindings[fixed_len + i] = .{ .name = v, .value = val };
             if (checkGuardSystem(machine, must_be_true, must_be_false, cfg, .{ .bindings = bindings })) {
                 return bindings;
             }
@@ -785,23 +1047,63 @@ fn solveGuardSystem(
         return null;
     }
 
-    const k = vars.items.len;
     const total: usize = @as(usize, 1) << @intCast(k);
-    const bindings = try gpa.alloc(GuardBinding, k);
-    errdefer gpa.free(bindings);
+    const trial = try gpa.alloc(GuardBinding, fixed_len + k);
+    defer gpa.free(trial);
+    @memcpy(trial[0..fixed_len], fixed_bindings);
 
     for (0..total) |mask| {
-        for (vars.items, 0..) |v, i| {
+        for (free_vars.items, 0..) |v, i| {
             // Try `true` first when mask == 0
             const bit_is_false = ((mask >> @intCast(i)) & 1) == 1;
-            bindings[i] = .{ .name = v, .value = !bit_is_false };
+            trial[fixed_len + i] = .{ .name = v, .value = !bit_is_false };
         }
-        if (checkGuardSystem(machine, must_be_true, must_be_false, cfg, .{ .bindings = bindings })) {
-            return bindings;
+        if (checkGuardSystem(machine, must_be_true, must_be_false, cfg, .{ .bindings = trial })) {
+            var sol_vals: [12]bool = undefined;
+            for (0..k) |i| sol_vals[i] = trial[fixed_len + i].value;
+
+            // Prune free variables that are don't-cares under the remaining bindings.
+            var kept_mask: u16 = @intCast((@as(usize, 1) << @intCast(k)) - 1);
+            for (0..k) |drop_i| {
+                const cand_mask = kept_mask & ~(@as(u16, 1) << @intCast(drop_i));
+                var dc_indices: [12]usize = undefined;
+                var dc_count: usize = 0;
+                for (0..k) |j| {
+                    if ((cand_mask & (@as(u16, 1) << @intCast(j))) != 0) {
+                        trial[fixed_len + j].value = sol_vals[j];
+                    } else {
+                        dc_indices[dc_count] = j;
+                        dc_count += 1;
+                    }
+                }
+                const dc_total: usize = @as(usize, 1) << @intCast(dc_count);
+                var all_ok = true;
+                for (0..dc_total) |dc_mask| {
+                    for (0..dc_count) |d| {
+                        trial[fixed_len + dc_indices[d]].value = ((dc_mask >> @intCast(d)) & 1) == 1;
+                    }
+                    if (!checkGuardSystem(machine, must_be_true, must_be_false, cfg, .{ .bindings = trial })) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if (all_ok) kept_mask = cand_mask;
+            }
+
+            const kept_count: usize = @popCount(kept_mask);
+            const out = try gpa.alloc(GuardBinding, fixed_len + kept_count);
+            @memcpy(out[0..fixed_len], fixed_bindings);
+            var out_i = fixed_len;
+            for (0..k) |i| {
+                if ((kept_mask & (@as(u16, 1) << @intCast(i))) != 0) {
+                    out[out_i] = .{ .name = free_vars.items[i], .value = sol_vals[i] };
+                    out_i += 1;
+                }
+            }
+            return out;
         }
     }
 
-    gpa.free(bindings);
     return null;
 }
 
@@ -899,9 +1201,9 @@ fn regionsShareEvent(machine: *const Machine, r1: StateId, r2: StateId) bool {
     return false;
 }
 
-fn isUncoupledLocalStep(machine: *const Machine, coupled_regions: []const bool, step_res: *const semantics.StepResult) bool {
-    if (step_res.fired_transitions.len != 1) return false;
-    const tid = step_res.fired_transitions[0];
+fn isUncoupledLocalStep(machine: *const Machine, coupled_regions: []const bool, fired_transitions: []const TransitionId) bool {
+    if (fired_transitions.len != 1) return false;
+    const tid = fired_transitions[0];
     const src = machine.transition_sources[tid];
     const r_src = enclosingRegion(machine, src) orelse return false;
     if (coupled_regions[r_src]) return false;
@@ -1166,4 +1468,174 @@ test "testgen covers shadowed multi-branch guards by falsifying earlier sibling 
     try std.testing.expect(reached_a);
     try std.testing.expect(reached_b);
     try std.testing.expect(found_invalid);
+}
+
+test "testgen covers all eventless always branches guarded by opaque predicates and downstream states" {
+    const gpa = std.testing.allocator;
+    const parser = @import("parser.zig");
+    const validate = @import("validate.zig");
+
+    const src =
+        \\machine Gate {
+        \\  initial Idle
+        \\  state Idle {
+        \\    on Submit -> Evaluating
+        \\  }
+        \\  state Evaluating {
+        \\    always [freeze_active && !is_hotfix] -> Frozen / notify_freeze
+        \\    always [freeze_active && is_hotfix] -> PendingApproval / request_hotfix_review
+        \\    always [!freeze_active && requires_approval] -> PendingApproval / request_review
+        \\    always [!freeze_active && !requires_approval] -> Approved / auto_approve
+        \\  }
+        \\  state Frozen {
+        \\    on Unfreeze -> Evaluating
+        \\  }
+        \\  state PendingApproval {
+        \\    on Approve -> Approved
+        \\  }
+        \\  final state Approved
+        \\}
+    ;
+    var parsed = try parser.parse(gpa, src);
+    defer parsed.deinit(gpa);
+    const m = &(parsed.machine.?);
+    var val = try validate.validate(gpa, m);
+    defer val.deinit(gpa);
+    try std.testing.expect(!val.hasErrors());
+
+    var plan = try generate(gpa, m, .{ .include_invalid = false });
+    defer plan.deinit(gpa);
+
+    var covered_frozen = false;
+    var covered_hotfix_pending = false;
+    var covered_review_pending = false;
+    var covered_approved = false;
+    var covered_unfreeze = false;
+    var covered_approve = false;
+
+    for (plan.cases) |tc| {
+        if (std.mem.eql(u8, tc.source_state, "Evaluating")) {
+            if (std.mem.eql(u8, tc.target_state, "Frozen")) covered_frozen = true;
+            if (std.mem.eql(u8, tc.target_state, "PendingApproval") and
+                std.mem.indexOf(u8, tc.guard_desc, "is_hotfix") != null) covered_hotfix_pending = true;
+            if (std.mem.eql(u8, tc.target_state, "PendingApproval") and
+                std.mem.indexOf(u8, tc.guard_desc, "requires_approval") != null) covered_review_pending = true;
+            if (std.mem.eql(u8, tc.target_state, "Approved")) covered_approved = true;
+        }
+        if (std.mem.eql(u8, tc.source_state, "Frozen") and std.mem.eql(u8, tc.event, "Unfreeze")) {
+            covered_unfreeze = true;
+        }
+        if (std.mem.eql(u8, tc.source_state, "PendingApproval") and std.mem.eql(u8, tc.event, "Approve")) {
+            covered_approve = true;
+        }
+    }
+
+    try std.testing.expect(covered_frozen);
+    try std.testing.expect(covered_hotfix_pending);
+    try std.testing.expect(covered_review_pending);
+    try std.testing.expect(covered_approved);
+    try std.testing.expect(covered_unfreeze);
+    try std.testing.expect(covered_approve);
+}
+
+test "testgen covers initial state eventless opaque choice and downstream transitions" {
+    const gpa = std.testing.allocator;
+    const parser = @import("parser.zig");
+    const validate = @import("validate.zig");
+
+    const src =
+        \\machine M {
+        \\  initial C
+        \\  state C {
+        \\    always [a] -> X
+        \\    always [!a] -> Y
+        \\  }
+        \\  state X {
+        \\    on E -> Z
+        \\  }
+        \\  final state Y
+        \\  final state Z
+        \\}
+    ;
+    var parsed = try parser.parse(gpa, src);
+    defer parsed.deinit(gpa);
+    const m = &(parsed.machine.?);
+    var val = try validate.validate(gpa, m);
+    defer val.deinit(gpa);
+    try std.testing.expect(!val.hasErrors());
+
+    var plan = try generate(gpa, m, .{ .include_invalid = false });
+    defer plan.deinit(gpa);
+
+    var covered_c_to_x = false;
+    var covered_c_to_y = false;
+    var covered_x_to_z = false;
+
+    for (plan.cases) |tc| {
+        if (std.mem.eql(u8, tc.source_state, "C") and std.mem.eql(u8, tc.target_state, "X")) {
+            covered_c_to_x = true;
+            try std.testing.expectEqual(@as(usize, 0), tc.setup.len);
+            try std.testing.expectEqualStrings("(initial)", tc.event);
+            try std.testing.expect(tc.trigger_assumptions.len == 1 and
+                std.mem.eql(u8, tc.trigger_assumptions[0].name, "a") and
+                tc.trigger_assumptions[0].value == true);
+        }
+        if (std.mem.eql(u8, tc.source_state, "C") and std.mem.eql(u8, tc.target_state, "Y")) {
+            covered_c_to_y = true;
+            try std.testing.expectEqual(@as(usize, 0), tc.setup.len);
+            try std.testing.expectEqualStrings("(initial)", tc.event);
+            try std.testing.expect(tc.trigger_assumptions.len == 1 and
+                std.mem.eql(u8, tc.trigger_assumptions[0].name, "a") and
+                tc.trigger_assumptions[0].value == false);
+        }
+        if (std.mem.eql(u8, tc.source_state, "X") and std.mem.eql(u8, tc.event, "E") and std.mem.eql(u8, tc.target_state, "Z")) {
+            covered_x_to_z = true;
+            try std.testing.expectEqual(@as(usize, 1), tc.setup.len);
+            try std.testing.expectEqualStrings("(initial)", tc.setup[0].event);
+            try std.testing.expect(tc.setup[0].assumptions.len == 1 and
+                std.mem.eql(u8, tc.setup[0].assumptions[0].name, "a") and
+                tc.setup[0].assumptions[0].value == true);
+        }
+    }
+
+    try std.testing.expect(covered_c_to_x);
+    try std.testing.expect(covered_c_to_y);
+    try std.testing.expect(covered_x_to_z);
+}
+
+test "testgen explores staying in state when non-exhaustive always opaque guard is false" {
+    const gpa = std.testing.allocator;
+    const parser = @import("parser.zig");
+    const validate = @import("validate.zig");
+
+    const src =
+        \\machine PartialAlways {
+        \\  initial C
+        \\  state C {
+        \\    always [a] -> X
+        \\    on E -> Y
+        \\  }
+        \\  final state X
+        \\  final state Y
+        \\}
+    ;
+    var parsed = try parser.parse(gpa, src);
+    defer parsed.deinit(gpa);
+    const m = &(parsed.machine.?);
+    var val = try validate.validate(gpa, m);
+    defer val.deinit(gpa);
+    try std.testing.expect(!val.hasErrors());
+
+    var plan = try generate(gpa, m, .{ .include_invalid = false });
+    defer plan.deinit(gpa);
+
+    var covered_c_to_x = false;
+    var covered_c_to_y = false;
+    for (plan.cases) |tc| {
+        if (std.mem.eql(u8, tc.source_state, "C") and std.mem.eql(u8, tc.target_state, "X")) covered_c_to_x = true;
+        if (std.mem.eql(u8, tc.source_state, "C") and std.mem.eql(u8, tc.event, "E") and std.mem.eql(u8, tc.target_state, "Y")) covered_c_to_y = true;
+    }
+
+    try std.testing.expect(covered_c_to_x);
+    try std.testing.expect(covered_c_to_y);
 }
