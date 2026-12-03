@@ -12,6 +12,7 @@ const format = statemach.format;
 const git = statemach.git;
 
 const max_file_size = 16 * 1024 * 1024;
+const skill_doc = @embedFile("skill.md");
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -57,6 +58,8 @@ pub fn runCli(
         return cmdTests(gpa, io, rest, stdout, stderr);
     } else if (std.mem.eql(u8, subcmd, "diff")) {
         return cmdDiff(gpa, io, rest, stdout, stderr);
+    } else if (std.mem.eql(u8, subcmd, "skill")) {
+        return cmdSkill(rest, stdout, stderr);
     } else {
         try stderr.print("unknown command '{s}'\n", .{subcmd});
         try printUsage(stderr);
@@ -71,8 +74,22 @@ fn printUsage(w: *Io.Writer) Io.Writer.Error!void {
         \\  statemach tests <file.sm> [--format text|md|json] [--no-invalid]
         \\  statemach diff <old.sm> <new.sm> [--format text|md|json]
         \\  statemach diff --git [rev] <file.sm> [--format text|md|json]
+        \\  statemach skill
         \\
     );
+}
+
+fn cmdSkill(
+    args: []const []const u8,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) !u8 {
+    if (args.len != 0) {
+        try stderr.writeAll("usage: statemach skill\n");
+        return 2;
+    }
+    try stdout.writeAll(skill_doc);
+    return 0;
 }
 
 const ParsedFlags = struct {
@@ -473,4 +490,51 @@ test "CLI check returns non-zero exit code on invalid statechart" {
     const code = try runCli(gpa, io, &.{ "statemach", "check", bad_path }, &out.writer, &err.writer);
     try std.testing.expectEqual(@as(u8, 1), code);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "invalid_initial") != null);
+}
+
+test "CLI skill prints embedded skill doc and rejects extra args" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var err: Io.Writer.Allocating = .init(gpa);
+        defer err.deinit();
+
+        const code = try runCli(gpa, io, &.{ "statemach", "skill" }, &out.writer, &err.writer);
+        try std.testing.expectEqual(@as(u8, 0), code);
+        try std.testing.expectEqualStrings(skill_doc, out.written());
+        try std.testing.expectEqual(@as(usize, 0), err.written().len);
+    }
+
+    {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var err: Io.Writer.Allocating = .init(gpa);
+        defer err.deinit();
+
+        const code = try runCli(gpa, io, &.{ "statemach", "skill", "extra" }, &out.writer, &err.writer);
+        try std.testing.expectEqual(@as(u8, 2), code);
+        try std.testing.expectEqual(@as(usize, 0), out.written().len);
+        try std.testing.expect(std.mem.indexOf(u8, err.written(), "usage: statemach skill") != null);
+    }
+}
+
+test "embedded skill doc example parses and validates cleanly" {
+    const gpa = std.testing.allocator;
+    const start_marker = "```sm\n";
+    const start_idx = std.mem.indexOf(u8, skill_doc, start_marker) orelse return error.MissingExample;
+    const after_start = skill_doc[start_idx + start_marker.len ..];
+    const end_idx = std.mem.indexOf(u8, after_start, "\n```") orelse return error.MissingExampleEnd;
+    const example_sm = after_start[0..end_idx];
+
+    var parsed = try parser.parse(gpa, example_sm);
+    defer parsed.deinit(gpa);
+    try std.testing.expect(!parsed.hasErrors());
+    try std.testing.expect(parsed.machine != null);
+
+    var val = try validate.validate(gpa, &(parsed.machine.?));
+    defer val.deinit(gpa);
+    try std.testing.expect(!val.hasErrors());
 }
