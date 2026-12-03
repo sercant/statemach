@@ -1,0 +1,47 @@
+machine OrderCheckout {
+  initial Draft
+
+  state Draft "Order is being assembled by the customer" {
+    on UpdateCart / recalculate_totals
+    on Submit [has_items] -> Processing / reserve_cart
+    on Cancel -> Cancelled
+  }
+
+  parallel Processing "Payment and inventory run concurrently" {
+    entry / start_timeout
+    exit / clear_timeout
+
+    region Payment {
+      initial Pending
+
+      state Pending {
+        on Pay [card_valid] -> Paid / charge_card
+        on Pay [!card_valid] -> Failed / log_decline
+      }
+
+      final state Paid
+
+      state Failed {
+        on Retry -> Pending / reset_attempt
+      }
+    }
+
+    region Inventory {
+      initial Checking
+
+      state Checking {
+        on StockReserved -> Reserved
+        on OutOfStock -> Unavailable / notify_ops
+      }
+
+      final state Reserved
+      state Unavailable
+    }
+
+    always [in(Payment.Paid) && in(Inventory.Reserved)] -> Completed / emit_receipt
+    on Cancel [!in(Payment.Paid)] -> Cancelled / release_stock
+  }
+
+  final state Completed
+  final state Cancelled
+}
