@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Build
+        run: zig build
+
+      - name: Run Zig tests
+        run: zig build test
+
+      - name: Run Release Pipeline conformance tests
+        run: python3 -m unittest discover -s examples/release_pipeline -v

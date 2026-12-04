@@ -4,4 +4,6 @@ zig-pkg/
 *.o
 __pycache__/
 *.py[cod]
+.ruff_cache/
+*.vsix
 

@@ -1,6 +1,3 @@
-<!-- generic -->
-- Avoid printing file path in grep or ripgrep commands.
-- Prefer to se `rtk <cmd>` cli to make outputs token-optimized. e.g. `rtk grep ...`. To bypass it, use `rtk bypass <cmd>`.
 <!-- coding -->
 - Think before coding: State assumptions explicitly, clarify ambiguities instead of guessing, surface trade-offs, and push back with simpler alternatives.
 - Simplicity first: Write the minimum code required. Avoid speculative features, premature abstractions, and unrequested flexibility.
