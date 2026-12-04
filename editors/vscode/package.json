@@ -1,14 +1,20 @@
 {
   "name": "statemach",
   "displayName": "Statemach (.sm)",
-  "description": "Syntax highlighting for Statemach (.sm) statechart files",
+  "description": "Syntax highlighting and live statechart preview for Statemach (.sm) files",
   "version": "0.1.0",
   "publisher": "statemach",
+  "license": "MIT",
   "engines": {
     "vscode": "^1.60.0"
   },
   "categories": [
     "Programming Languages"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:statemach",
+    "onCommand:statemach.openPreview"
   ],
   "contributes": {
     "languages": [
@@ -30,6 +36,32 @@
         "scopeName": "source.statemach",
         "path": "./syntaxes/statemach.tmLanguage.json"
       }
-    ]
+    ],
+    "commands": [
+      {
+        "command": "statemach.openPreview",
+        "title": "Statemach: Open Preview to the Side",
+        "icon": "$(preview)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "statemach.openPreview",
+          "when": "resourceLangId == statemach",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Statemach",
+      "properties": {
+        "statemach.binaryPath": {
+          "type": "string",
+          "default": "statemach",
+          "description": "Path to the statemach CLI executable used for live preview rendering."
+        }
+      }
+    }
   }
 }
