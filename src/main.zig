@@ -10,6 +10,7 @@ const testgen = statemach.testgen;
 const diff = statemach.diff;
 const format = statemach.format;
 const git = statemach.git;
+const viz = statemach.viz;
 
 const max_file_size = 16 * 1024 * 1024;
 const skill_doc = @embedFile("skill.md");
@@ -70,6 +71,17 @@ pub fn runCli(
     stdout: *Io.Writer,
     stderr: *Io.Writer,
 ) !u8 {
+    return runCliWithStdin(gpa, io, args, null, stdout, stderr);
+}
+
+pub fn runCliWithStdin(
+    gpa: Allocator,
+    io: Io,
+    args: []const []const u8,
+    stdin_reader: ?*Io.Reader,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) !u8 {
     if (args.len < 2 or std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help")) {
         try printUsage(stdout);
         return if (args.len < 2) 2 else 0;
@@ -84,6 +96,8 @@ pub fn runCli(
         return cmdTests(gpa, io, rest, stdout, stderr);
     } else if (std.mem.eql(u8, subcmd, "diff")) {
         return cmdDiff(gpa, io, rest, stdout, stderr);
+    } else if (std.mem.eql(u8, subcmd, "viz")) {
+        return cmdViz(gpa, io, rest, stdin_reader, stdout, stderr);
     } else if (std.mem.eql(u8, subcmd, "skill")) {
         return cmdSkill(rest, stdout, stderr);
     } else {
@@ -100,6 +114,7 @@ fn printUsage(w: *Io.Writer) Io.Writer.Error!void {
         \\  statemach tests <file.sm> [--format text|md|json] [--no-invalid]
         \\  statemach diff <old.sm> <new.sm> [--format text|md|json]
         \\  statemach diff --git [rev] <file.sm> [--format text|md|json]
+        \\  statemach viz <file.sm|-> [--format mermaid|d2] [--direction td|lr] [--layout dagre|elk|...] [--compact] [--docs]
         \\  statemach skill
         \\
     );
@@ -367,6 +382,140 @@ fn cmdDiff(
     return 0;
 }
 
+const VizFlags = struct {
+    opts: viz.Options = .{},
+    layout_set: bool = false,
+    target: ?[]const u8 = null,
+};
+
+const viz_usage = "usage: statemach viz <file.sm|-> [--format mermaid|d2] [--direction td|lr] [--layout dagre|elk|elk.layered|elk.stress|elk.force|elk.mrtree|elk.radial] [--compact] [--docs]\n";
+
+fn parseVizFlags(args: []const []const u8, stderr: *Io.Writer) !?VizFlags {
+    var flags: VizFlags = .{};
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--format")) {
+            i += 1;
+            if (i >= args.len) {
+                try stderr.writeAll("missing argument for --format\n");
+                return null;
+            }
+            flags.opts.format = viz.VizFormat.parse(args[i]) orelse {
+                try stderr.print("invalid --format '{s}'\n", .{args[i]});
+                return null;
+            };
+        } else if (std.mem.startsWith(u8, arg, "--format=")) {
+            const val = arg["--format=".len..];
+            flags.opts.format = viz.VizFormat.parse(val) orelse {
+                try stderr.print("invalid --format '{s}'\n", .{val});
+                return null;
+            };
+        } else if (std.mem.eql(u8, arg, "--direction")) {
+            i += 1;
+            if (i >= args.len) {
+                try stderr.writeAll("missing argument for --direction\n");
+                return null;
+            }
+            flags.opts.direction = viz.Direction.parse(args[i]) orelse {
+                try stderr.print("invalid --direction '{s}'\n", .{args[i]});
+                return null;
+            };
+        } else if (std.mem.startsWith(u8, arg, "--direction=")) {
+            const val = arg["--direction=".len..];
+            flags.opts.direction = viz.Direction.parse(val) orelse {
+                try stderr.print("invalid --direction '{s}'\n", .{val});
+                return null;
+            };
+        } else if (std.mem.eql(u8, arg, "--layout")) {
+            i += 1;
+            if (i >= args.len) {
+                try stderr.writeAll("missing argument for --layout\n");
+                return null;
+            }
+            flags.opts.layout = viz.Layout.parse(args[i]) orelse {
+                try stderr.print("invalid --layout '{s}'\n", .{args[i]});
+                return null;
+            };
+            flags.layout_set = true;
+        } else if (std.mem.startsWith(u8, arg, "--layout=")) {
+            const val = arg["--layout=".len..];
+            flags.opts.layout = viz.Layout.parse(val) orelse {
+                try stderr.print("invalid --layout '{s}'\n", .{val});
+                return null;
+            };
+            flags.layout_set = true;
+        } else if (std.mem.eql(u8, arg, "--compact")) {
+            flags.opts.compact = true;
+        } else if (std.mem.eql(u8, arg, "--docs")) {
+            flags.opts.include_docs = true;
+        } else if (!std.mem.eql(u8, arg, "-") and std.mem.startsWith(u8, arg, "-")) {
+            try stderr.print("unknown option '{s}'\n", .{arg});
+            return null;
+        } else {
+            if (flags.target != null) {
+                try stderr.writeAll(viz_usage);
+                return null;
+            }
+            flags.target = arg;
+        }
+    }
+
+    if (flags.target == null) {
+        try stderr.writeAll(viz_usage);
+        return null;
+    }
+
+    if (flags.layout_set and flags.opts.format != .mermaid) {
+        try stderr.writeAll("--layout is only supported with --format mermaid\n");
+        return null;
+    }
+
+    return flags;
+}
+
+fn readStdin(gpa: Allocator, io: Io, stdin_reader: ?*Io.Reader, stderr: *Io.Writer) !?[]u8 {
+    if (stdin_reader) |r| {
+        return r.allocRemaining(gpa, .limited(max_file_size)) catch |err| {
+            try stderr.print("error reading '<stdin>': {s}\n", .{@errorName(err)});
+            return null;
+        };
+    }
+    var buf: [4096]u8 = undefined;
+    var stdin_fr = Io.File.stdin().readerStreaming(io, &buf);
+    return stdin_fr.interface.allocRemaining(gpa, .limited(max_file_size)) catch |err| {
+        try stderr.print("error reading '<stdin>': {s}\n", .{@errorName(err)});
+        return null;
+    };
+}
+
+fn cmdViz(
+    gpa: Allocator,
+    io: Io,
+    args: []const []const u8,
+    stdin_reader: ?*Io.Reader,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) !u8 {
+    const flags = (try parseVizFlags(args, stderr)) orelse return 2;
+    const target = flags.target.?;
+    const is_stdin = std.mem.eql(u8, target, "-");
+    const label = if (is_stdin) "<stdin>" else target;
+
+    const source = (if (is_stdin)
+        try readStdin(gpa, io, stdin_reader, stderr)
+    else
+        try readSmFile(gpa, io, target, stderr)) orelse return 1;
+    defer gpa.free(source);
+
+    var loaded = (try parseAndValidateOrReport(gpa, label, source, .text, stderr)) orelse return 1;
+    defer loaded.deinit(gpa);
+
+    try viz.render(&loaded.machine, flags.opts, stdout);
+    return 0;
+}
+
 fn runGitCmd(gpa: Allocator, io: Io, dir_path: []const u8, git_args: []const []const u8) !void {
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
@@ -601,5 +750,118 @@ test "CLI exits quietly on broken stdout pipe during write and flush" {
 
         const code = try runCliToFileWriters(gpa, io, &.{ "statemach", "skill" }, &out_fw, &err_fw);
         try std.testing.expectEqual(@as(u8, 0), code);
+    }
+}
+
+test "CLI viz supports files, stdin (-), formats, direction, compact, docs, and errors" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const sample =
+        \\machine Demo "Sample doc" {
+        \\  initial Idle
+        \\  state Idle "Waiting" {
+        \\    entry / enter_idle
+        \\    on Start -> Active / go "Start work"
+        \\  }
+        \\  final state Active
+        \\}
+    ;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "demo.sm", .data = sample });
+    const demo_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/demo.sm", .{tmp.sub_path});
+    defer gpa.free(demo_path);
+
+    // 1. Default mermaid from file
+    {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var err: Io.Writer.Allocating = .init(gpa);
+        defer err.deinit();
+
+        const code = try runCli(gpa, io, &.{ "statemach", "viz", demo_path }, &out.writer, &err.writer);
+        try std.testing.expectEqual(@as(u8, 0), code);
+        try std.testing.expect(std.mem.startsWith(u8, out.written(), "stateDiagram-v2\n  direction TB\n"));
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "Idle --> Active : Start / go\n") != null);
+    }
+
+    // 2. D2 with --direction lr, --compact, --docs
+    {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var err: Io.Writer.Allocating = .init(gpa);
+        defer err.deinit();
+
+        const code = try runCli(gpa, io, &.{ "statemach", "viz", demo_path, "--format", "d2", "--direction=lr", "--compact", "--docs" }, &out.writer, &err.writer);
+        try std.testing.expectEqual(@as(u8, 0), code);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "direction: right\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "# Sample doc\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "entry /") == null);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "Idle -> Active: \"Start - Start work\"\n") != null);
+    }
+
+    // 3. Stdin (-) with mermaid --direction lr
+    {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var err: Io.Writer.Allocating = .init(gpa);
+        defer err.deinit();
+        var in_reader = Io.Reader.fixed(sample);
+
+        const code = try runCliWithStdin(gpa, io, &.{ "statemach", "viz", "-", "--direction", "lr" }, &in_reader, &out.writer, &err.writer);
+        try std.testing.expectEqual(@as(u8, 0), code);
+        try std.testing.expect(std.mem.startsWith(u8, out.written(), "stateDiagram-v2\n  direction LR\n"));
+    }
+
+    // 4. Invalid .sm from stdin returns exit code 1 with diagnostic on stderr
+    {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var err: Io.Writer.Allocating = .init(gpa);
+        defer err.deinit();
+        var in_reader = Io.Reader.fixed("machine Bad { initial Ghost state Real }");
+
+        const code = try runCliWithStdin(gpa, io, &.{ "statemach", "viz", "-" }, &in_reader, &out.writer, &err.writer);
+        try std.testing.expectEqual(@as(u8, 1), code);
+        try std.testing.expect(std.mem.indexOf(u8, err.written(), "<stdin>:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err.written(), "invalid_initial") != null);
+    }
+
+    // 5. Invalid flags / missing args return exit code 2
+    {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var err: Io.Writer.Allocating = .init(gpa);
+        defer err.deinit();
+
+        try std.testing.expectEqual(@as(u8, 2), try runCli(gpa, io, &.{ "statemach", "viz" }, &out.writer, &err.writer));
+        try std.testing.expectEqual(@as(u8, 2), try runCli(gpa, io, &.{ "statemach", "viz", demo_path, "--format", "svg" }, &out.writer, &err.writer));
+        try std.testing.expectEqual(@as(u8, 2), try runCli(gpa, io, &.{ "statemach", "viz", demo_path, "--direction", "up" }, &out.writer, &err.writer));
+        try std.testing.expectEqual(@as(u8, 2), try runCli(gpa, io, &.{ "statemach", "viz", demo_path, "--layout", "bogus" }, &out.writer, &err.writer));
+        try std.testing.expectEqual(@as(u8, 2), try runCli(gpa, io, &.{ "statemach", "viz", demo_path, "--format", "d2", "--layout", "elk" }, &out.writer, &err.writer));
+    }
+
+    // 6. Mermaid --layout elk and --layout=elk.layered
+    {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var err: Io.Writer.Allocating = .init(gpa);
+        defer err.deinit();
+
+        const code = try runCli(gpa, io, &.{ "statemach", "viz", demo_path, "--layout", "elk" }, &out.writer, &err.writer);
+        try std.testing.expectEqual(@as(u8, 0), code);
+        try std.testing.expect(std.mem.startsWith(u8, out.written(), "---\nconfig:\n  layout: elk\n---\nstateDiagram-v2\n"));
+    }
+    {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var err: Io.Writer.Allocating = .init(gpa);
+        defer err.deinit();
+
+        const code = try runCli(gpa, io, &.{ "statemach", "viz", demo_path, "--layout=elk.layered" }, &out.writer, &err.writer);
+        try std.testing.expectEqual(@as(u8, 0), code);
+        try std.testing.expect(std.mem.startsWith(u8, out.written(), "---\nconfig:\n  layout: elk.layered\n---\nstateDiagram-v2\n"));
     }
 }

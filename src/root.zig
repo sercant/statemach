@@ -7,6 +7,7 @@ pub const testgen = @import("testgen.zig");
 pub const diff = @import("diff.zig");
 pub const format = @import("format.zig");
 pub const git = @import("git.zig");
+pub const viz = @import("viz.zig");
 
 test {
     _ = ir;
@@ -18,4 +19,5 @@ test {
     _ = diff;
     _ = format;
     _ = git;
+    _ = viz;
 }

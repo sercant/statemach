@@ -14,12 +14,14 @@ statemach check <file.sm> [--format text|json]
 statemach tests <file.sm> [--format text|md|json] [--no-invalid]
 statemach diff <old.sm> <new.sm> [--format text|md|json]
 statemach diff --git [rev] <file.sm> [--format text|md|json]
+statemach viz <file.sm|-> [--format mermaid|d2] [--direction td|lr] [--layout dagre|elk|...] [--compact] [--docs]
 statemach skill
 ```
 
 - `check`: Parse and statically validate `<file.sm>`. Exit `0` when error-free (warnings still exit `0`), `1` on parse/validation/IO error, `2` on invalid usage. Supports `text` and `json` only (`--format md` is invalid).
 - `tests`: Validate `<file.sm>` and emit a deterministic test plan covering reachable transitions, guard combinations, parallel regions, and negative (invalid-event) cases. Pass `--no-invalid` to omit negative cases.
 - `diff`: Compare two `.sm` files or compare a working-tree file against a git revision (`--git`, defaults to `HEAD`). Reports structural changes and a diff-scoped test plan (`NEW`, `MODIFIED`, `REMOVED`, `unchanged`).
+- `viz`: Validate `<file.sm>` (or `-` to read from stdin) and emit a Mermaid `stateDiagram-v2` (default) or D2 diagram to stdout. Supports `--direction td|lr` (default `td`), `--layout dagre|elk|elk.layered|elk.stress|elk.force|elk.mrtree|elk.radial` (Mermaid only, default `dagre`), `--compact` (omit actions, entry/exit, and internal transitions), and `--docs` (include state and transition docstrings).
 - `skill`: Print this skill document to stdout.
 
 ## `.sm` File Syntax
